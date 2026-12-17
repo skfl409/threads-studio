@@ -229,21 +229,60 @@ function srcCount(){$("srcCount").textContent=Array.from($("src").value).length+
 $("src").addEventListener("input",function(){srcCount();try{localStorage.setItem("threads-studio-draft",$("src").value)}catch(e){}});srcCount();
 
 function hex(n){var a=new Uint8Array(n);crypto.getRandomValues(a);return Array.from(a).map(function(b){return b.toString(16).padStart(2,"0")}).join("")}
+// 요청은 공개 MQTT 중계 서버로 오간다(작업기 mq.js 와 같은 함수). 첫 서버가 안 되면 다음 서버로 넘어간다.
+function mqOpen(url, onMsg, onClose) {
+  return new Promise(function (resolve, reject) {
+    var ws, buf = new Uint8Array(0), ok = false, closed = false, ping = null, pid = 0, waits = {}, enc = new TextEncoder(), dec = new TextDecoder();
+    var api = { last: Date.now(),
+      sub: function (topic) { return new Promise(function (res, rej) { var id = ++pid; waits[id] = res; setTimeout(function () { if (waits[id]) { delete waits[id]; rej(new Error('suback timeout')); } }, 8000); pkt(0x82, [new Uint8Array([id >> 8, id & 255]), str(topic), new Uint8Array([0])]); }); },
+      pub: function (topic, text) { pkt(0x30, [str(topic), enc.encode(text)]); },
+      close: function () { closed = true; clearTimeout(to); clearInterval(ping); try { ws.close(); } catch (e) {} } };
+    function fail(e) { if (closed) return; closed = true; clearTimeout(to); clearInterval(ping); try { ws.close(); } catch (x) {} if (!ok) reject(e); else if (onClose) onClose(e); }
+    function str(s) { var b = enc.encode(s), o = new Uint8Array(b.length + 2); o[0] = b.length >> 8; o[1] = b.length & 255; o.set(b, 2); return o; }
+    function pkt(type, parts) {
+      var n = 0, i; for (i = 0; i < parts.length; i++) n += parts[i].length;
+      var len = [], x = n, d; do { d = x % 128; x = Math.floor(x / 128); if (x > 0) d |= 128; len.push(d); } while (x > 0);
+      var o = new Uint8Array(1 + len.length + n); o[0] = type; o.set(len, 1); var p = 1 + len.length;
+      for (i = 0; i < parts.length; i++) { o.set(parts[i], p); p += parts[i].length; }
+      ws.send(o);
+    }
+    try { ws = new WebSocket(url, 'mqtt'); } catch (e) { return reject(e); }
+    ws.binaryType = 'arraybuffer';
+    var to = setTimeout(function () { fail(new Error('connect timeout')); }, 8000);
+    ws.onopen = function () { pkt(0x10, [str('MQTT'), new Uint8Array([4, 2, 0, 60]), str('mgts' + Math.random().toString(16).slice(2, 14))]); };
+    ws.onerror = function () { fail(new Error('ws error')); };
+    ws.onclose = function () { fail(new Error('closed')); };
+    ws.onmessage = function (ev) {
+      var inb = new Uint8Array(ev.data), nb = new Uint8Array(buf.length + inb.length); nb.set(buf); nb.set(inb, buf.length); buf = nb; api.last = Date.now();
+      for (;;) {
+        if (buf.length < 2) return;
+        var mul = 1, n = 0, i = 1, d;
+        do { if (i >= buf.length) return; d = buf[i++]; n += (d & 127) * mul; mul *= 128; } while (d & 128);
+        if (buf.length < i + n) return;
+        var h = buf[0], body = buf.slice(i, i + n); buf = buf.slice(i + n);
+        var type = h >> 4;
+        if (type === 2) { if (body[1] !== 0) return fail(new Error('connack ' + body[1])); ok = true; clearTimeout(to); ping = setInterval(function () { try { ws.send(new Uint8Array([0xC0, 0])); } catch (e) {} }, 30000); resolve(api); }
+        else if (type === 9) { var id = (body[0] << 8) | body[1]; if (waits[id]) { var w = waits[id]; delete waits[id]; w(); } }
+        else if (type === 3) { var tl = (body[0] << 8) | body[1], off = 2 + tl + ((h & 6) ? 2 : 0); try { onMsg && onMsg(dec.decode(body.subarray(2, 2 + tl)), dec.decode(body.subarray(off))); } catch (e) {} }
+      }
+    };
+  });
+}
 function requestVersions(src,target,types){
   return new Promise(function(resolve,reject){
-    var id=hex(12),got=[],parts=0,done=false,es=null,timer=null;
-    function finish(err,val){if(done)return;done=true;clearTimeout(timer);if(es)es.close();err?reject(err):resolve(val)}
-    try{es=new EventSource(D.ntfy+"/"+D.resPrefix+id+"/sse")}catch(e){return finish({code:"net"})}
-    es.addEventListener("message",function(ev){
-      var m;try{m=JSON.parse(JSON.parse(ev.data).message)}catch(e){return}
+    var id=hex(12),done=false,conn=null,timer=null,list=(D.mqtt||[]).slice();
+    function finish(err,val){if(done)return;done=true;clearTimeout(timer);if(conn)conn.close();err?reject(err):resolve(val)}
+    function onMsg(t,text){var m;try{m=JSON.parse(text)}catch(e){return}
       if(m.error)return finish({code:m.error});
-      if(Array.isArray(m.versions)){got[m.part-1]=m.versions;parts=m.parts;var n=0;for(var i=0;i<parts;i++)if(got[i])n++;if(n===parts)finish(null,[].concat.apply([],got))}
-    });
-    es.addEventListener("open",function(){
-      fetch(D.ntfy+"/"+D.reqTopic,{method:"POST",headers:{"Cache":"no"},body:JSON.stringify({id:id,src:src,target:target,types:types})}).then(function(r){if(!r.ok)finish({code:r.status===429?"limit":"net"})},function(){finish({code:"net"})});
-    },{once:true});
-    es.addEventListener("error",function(){if(es.readyState===2)finish({code:"net"})});
-    timer=setTimeout(function(){finish({code:"timeout"})},100000);
+      if(Array.isArray(m.versions))finish(null,m.versions)}
+    function tryNext(){
+      if(done)return;var url=list.shift();if(!url)return finish({code:"net"});
+      var mine=null;
+      mqOpen(url,onMsg,function(){if(mine&&mine===conn)finish({code:"net"})})
+        .then(function(c){mine=c;if(done){c.close();return}conn=c;return c.sub(D.resPrefix+id).then(function(){if(!done)c.pub(D.reqTopic,JSON.stringify({id:id,src:src,target:target,types:types}))})})
+        .catch(function(){if(mine){mine.close();if(conn===mine)conn=null}tryNext()});
+    }
+    timer=setTimeout(function(){finish({code:"timeout"})},100000);tryNext();
   });
 }
 function errText(c){
